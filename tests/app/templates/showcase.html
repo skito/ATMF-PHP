@@ -1,0 +1,16 @@
+{#use @app as a}
+<h3>{@a.title}</h3>
+<p>{@a.greeting {$user.nickname ?? $user.firstName}}</p>
+<p>{#template partials greeting}</p>
+<table>
+    {#each $cart.items as $item}
+    <tr>
+        <td>{$item.name}</td>
+        <td>{$item.qty}</td>
+        <td>{#if $item.qty >= 3}{@a.many}{#elseif $item.qty == 2}{@a.couple}{#else}{@a.single}{#end}</td>
+    </tr>
+    {#end}
+</table>
+<p>{@a.shipping}: {#if $cart.total >= 100}{@a.free}{#elseif $cart.total >= 50}{@a.reduced}{#else}{@a.full}{#end}</p>
+<p>{@a.nickname}: {$user.nickname ?? @a.noNickname}</p>
+<p>{#label note hidden}This line is hidden{#endlabel}{@a.escaping} <code>\{$user.firstName}</code></p>

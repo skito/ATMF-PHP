@@ -8,75 +8,69 @@
 
 namespace ATMF\CoreExtensions;
 
-class StrUppercase implements \ATMF\Extension
+/**
+ * Change of a text. The arguments are joined, e.g. {/upper $firstName " " $lastName}
+ */
+abstract class StrOperation implements \ATMF\Extension
 {
     public function __construct() {}
+
     public function Get($args)
     {
-        $str = '';
-        foreach($args as $arg) $str .= \ATMF\Tag::ToString($arg);
-        return mb_strtoupper($str);
-    }
-
-    public function Set($args, $value) {return false;}
-}
-\ATMF\Extensions::Register('upper', new StrUppercase());
-
-
-class StrLowercase implements \ATMF\Extension
-{
-    public function __construct() {}
-    public function Get($args)
-    {
-        $str = '';
-        foreach($args as $arg) $str .= \ATMF\Tag::ToString($arg);
-        return mb_strtolower($str);
-    }
-
-    public function Set($args, $value) {return false;}
-}
-\ATMF\Extensions::Register('lower', new StrLowercase());
-
-
-class StrUcfirst implements \ATMF\Extension
-{
-    public function __construct() {}
-    public function Get($args)
-    {
-        $str = '';
-        foreach($args as $arg) $str .= \ATMF\Tag::ToString($arg);
-
-        if ($str != '')
+        $sender = func_get_args()[1] ?? null; // Not in the declaration, so the classes which extend this one may have Get($args)
+        $texts = [];
+        $isFirst = true;
+        foreach($args as $arg)
         {
-            $firstChar = mb_substr($str, 0, 1);
-            $then = mb_substr($str, 1, null);
-            return mb_strtoupper($firstChar).$then;
+            $text = \ATMF\Tag::ToString($arg);
+            if ($text === '') continue;
+
+            $texts[] = $this->Change($text, $isFirst);
+            $isFirst = false;
         }
-        else return '';
+
+        return $sender !== null ? \ATMF\Variables::Join($sender, $texts) : implode('', $texts);
     }
+
+    /**
+     * @param string $text Text of an argument, it's never empty
+     * @param bool $isFirst Whether the whole text begins with it
+     * @return string
+     */
+    abstract protected function Change($text, $isFirst);
 
     public function Set($args, $value) {return false;}
 }
-\ATMF\Extensions::Register('ucfirst', new StrUcfirst());
 
-
-class StrLcfirst implements \ATMF\Extension
+class StrUppercase extends StrOperation
 {
-    public function __construct() {}
-    public function Get($args)
-    {
-        $str = '';
-        foreach($args as $arg) $str .= \ATMF\Tag::ToString($arg);
-
-        if ($str != '')
-        {
-            $firstChar = mb_substr($str, 0, 1);
-            $then = mb_substr($str, 1, null);
-            return mb_strtolower($firstChar).$then;
-        }
-        else return '';
-    }
-
-    public function Set($args, $value) {return false;}
+    protected function Change($text, $isFirst) {return mb_strtoupper($text);}
 }
-\ATMF\Extensions::Register('lcfirst', new StrLcfirst());
+\ATMF\Extensions::Register('upper', new StrUppercase(), true);
+
+
+class StrLowercase extends StrOperation
+{
+    protected function Change($text, $isFirst) {return mb_strtolower($text);}
+}
+\ATMF\Extensions::Register('lower', new StrLowercase(), true);
+
+
+class StrUcfirst extends StrOperation
+{
+    protected function Change($text, $isFirst)
+    {
+        return $isFirst ? mb_strtoupper(mb_substr($text, 0, 1)).mb_substr($text, 1) : $text;
+    }
+}
+\ATMF\Extensions::Register('ucfirst', new StrUcfirst(), true);
+
+
+class StrLcfirst extends StrOperation
+{
+    protected function Change($text, $isFirst)
+    {
+        return $isFirst ? mb_strtolower(mb_substr($text, 0, 1)).mb_substr($text, 1) : $text;
+    }
+}
+\ATMF\Extensions::Register('lcfirst', new StrLcfirst(), true);

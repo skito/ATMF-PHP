@@ -1,0 +1,18 @@
+{
+  "title": "ATMF test app",
+  "greeting": "Hello, $0!",
+  "steps": ["$0 steps", "one step"],
+  "onlyEnglish": "Only in English",
+  "files": { "one": "$0 file", "other": "$0 files" },
+  "right": "{#if $rights.$0}Allowed{#else}Denied{#end}",
+  "many": "many",
+  "couple": "a couple",
+  "single": "single",
+  "shipping": "Shipping",
+  "free": "free",
+  "reduced": "reduced",
+  "full": "full price",
+  "nickname": "Nickname",
+  "noNickname": "not set",
+  "escaping": "Escaped tag:"
+}

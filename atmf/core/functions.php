@@ -2,7 +2,7 @@
 
 /**
  * ATMF functions handler. Part of ATMF core.
- * @version: ATMF-PHP Engine 1.1
+ * @version: ATMF-PHP Engine 1.3
  * @license: Apache-2.0 License
  * @repository: https://github.com/skito/ATMF-PHP
  */
@@ -11,8 +11,8 @@ namespace ATMF;
 
 class Functions
 {
+    // Not used any more, the conditions are in the engine. It's here for the projects which reset it with reflection.
     private static $_lastConditionResults = [];
-    private static $_comparisonOperators = ['==', '!=', '>=', '<=', '>', '<'];
 
     public static function ProcessTag($sender, $tagName, $args)
     {
@@ -21,24 +21,24 @@ class Functions
             case '#template':
                 $name = Tag::ToString($args[0] ?? '');
                 $label = Tag::ToString($args[1] ?? '');
-                $template = $sender->GetTemplate($name);
-                if (!empty($template) && $label != '')
+                $template = (string)$sender->GetTemplate($name);
+                if ($template != '' && $label != '')
                 {
                     preg_match_all('/\{\#label\s+([a-z0-9-_\.]+)(?:\s+hidden)?\s*\}(.*)\{\#endlabel\}/imsxU', $template, $labels);
                     foreach($labels[0] as $key => $match)
                     {
                         $lblname = $labels[1][$key];
                         if ($lblname == $label)
-                            return $labels[2][$key];
+                            return $sender->AddScope($labels[2][$key]);
                     }
                     return '';
                 }
-                return $template;
+                return $sender->AddScope($template);
             case '#label':
                 $hidden = $args[1] ?? '';
-                return $hidden != 'hidden' ? '<%:block_start%><%:show%>' : '<%:block_start%><%:hide%>';
+                return self::StartBlock($sender, $hidden != 'hidden');
             case '#endlabel':
-                return '<%:block_end%>';
+                return $sender->Mark('block_end');
             case '#use':
                 $path = Tag::ToString($args[0] ?? '');
                 $operator = isset($args[1]) ? Tag::ToString($args[1]) : 'as';
@@ -54,27 +54,28 @@ class Functions
                 }
                 return '';
             case '#if':
-                $result = self::EvaluateCondition($sender, $args);
-                self::$_lastConditionResults[] = !$result;
-                return $result ? '<%:block_start%><%:show%>' : '<%:block_start%><%:hide%>';
+                $result = Conditions::Evaluate($sender, $args);
+                $sender->_conditions[] = !$result;
+                return self::StartBlock($sender, $result);
             case '#endif':
             case '#end':
-                if (count(self::$_lastConditionResults) > 0)
-                    array_pop(self::$_lastConditionResults);
-
-                return '<%:block_end%>';
+                array_pop($sender->_conditions);
+                return $sender->Mark('block_end');
             case '#elseif':
                 // Shown only if no previous branch is shown and the condition is true
-                $count = count(self::$_lastConditionResults);
-                $result = $count > 0 && self::$_lastConditionResults[$count-1] && self::EvaluateCondition($sender, $args);
-                if ($result) self::$_lastConditionResults[$count-1] = false;
-                return $result ? '<%:block_end%><%:block_start%><%:show%>' : '<%:block_end%><%:block_start%><%:hide%>';
+                $last = count($sender->_conditions) - 1;
+                $result = $last >= 0 && $sender->_conditions[$last] && Conditions::Evaluate($sender, $args);
+                if ($result) $sender->_conditions[$last] = false;
+                return $sender->Mark('block_end').self::StartBlock($sender, $result);
             case '#else':
-                $count = count(self::$_lastConditionResults);
-                $lastCondResult = ($count > 0) ? self::$_lastConditionResults[$count-1] : false;
-                return $lastCondResult ? '<%:block_end%><%:block_start%><%:show%>' : '<%:block_end%><%:block_start%><%:hide%>';
+                // The condition doesn't matter there
+                if (($args[0] ?? '') === 'if')
+                    Engine::Warn('ATMF Error: Wrong #else syntax! Use {#elseif} for another condition.');
+
+                $last = count($sender->_conditions) - 1;
+                return $sender->Mark('block_end').self::StartBlock($sender, $last >= 0 && $sender->_conditions[$last]);
             case '#each':
-                self::$_lastConditionResults[] = false; // Hollow push, it will be removed at #end match
+                $sender->_conditions[] = false; // Hollow push, it will be removed at #end match
                 $args = array_map([Tag::class, 'ToString'], $args);
                 if (count($args) == 3 && in_array(trim($args[1]), ['as', 'in']))
                 {
@@ -82,12 +83,23 @@ class Functions
                     $collection = trim($operator == 'as' ? $args[0] : $args[2]);
                     $item = trim($operator == 'as' ? $args[2] : $args[0]);
 
-                    if (strlen($collection) < 2 || strlen($item) < 2) die('ATMF Error: Wrong #each syntax!');
+                    if (strlen($collection) < 2 || strlen($item) < 2) throw new Exception('ATMF Error: Wrong #each syntax!');
 
-                    return '<%:block_start%><%:each%><%:'.substr($collection, 1).':'.substr($item, 1).'%>';
+                    $names = Tag::EscapeWord(substr($collection, 1)).':'.Tag::EscapeWord(substr($item, 1));
+
+                    // The rows are parsed after the other tags, but they still belong to the same template
+                    $scope = $sender->_scope > 0 ? $sender->Mark('scope', ':'.$sender->_scope) : '';
+                    return $sender->Mark('block_start').$sender->Mark('each').'<%:'.$names.'%>'.$scope;
                 }
-                else die('ATMF Error: Wrong #each syntax!');
+                else throw new Exception('ATMF Error: Wrong #each syntax!');
         }
+
+        return '';
+    }
+
+    private static function StartBlock($sender, $isShown)
+    {
+        return $sender->Mark('block_start').$sender->Mark($isShown ? 'show' : 'hide');
     }
 
     public static function SetTag($sender, $tagName, $args, $value)
@@ -105,169 +117,5 @@ class Functions
         }
 
         return false;
-    }
-
-    /**
-     * Evaluate #if condition, e.g. {#if $total >= 10 && !$disabled || $isAdmin}
-     * Operands without && or || between them are joined with &&. The && takes precedence over ||.
-     * @param mixed $sender ATMF engine
-     * @param array $args Condition arguments
-     * @return bool Condition result
-     */
-    private static function EvaluateCondition($sender, $args)
-    {
-        // Connectors and operators are kept as strings, operands as [value, negate] pairs
-        $tokens = [];
-        $negate = false;
-        foreach($args as $arg)
-        {
-            if (!($arg instanceof Literal))
-            {
-                $arg = trim(Tag::ToString($arg));
-                if ($arg === '') continue;
-
-                if (in_array($arg, ['&&', '||'], true) || in_array($arg, self::$_comparisonOperators, true))
-                {
-                    $tokens[] = $arg;
-                    continue;
-                }
-
-                // Single "!" negates the next operand
-                $name = ltrim($arg, '!');
-                if ((strlen($arg) - strlen($name)) % 2 == 1) $negate = !$negate;
-                if ($name === '') continue;
-                $arg = $name;
-            }
-
-            $tokens[] = [$arg, $negate];
-            $negate = false;
-        }
-
-        $result = null; // Result of the current && group, NULL until its first operand
-        $count = count($tokens);
-        for($i = 0; $i < $count; $i++)
-        {
-            $token = $tokens[$i];
-            if ($token === '||')
-            {
-                if ($result === true) return true;
-                $result = null;
-                continue;
-            }
-            elseif (!is_array($token)) continue;
-
-            $operator = null;
-            if (isset($tokens[$i + 2]) &&
-                is_string($tokens[$i + 1]) &&
-                in_array($tokens[$i + 1], self::$_comparisonOperators, true) &&
-                is_array($tokens[$i + 2]))
-            {
-                $operator = $tokens[$i + 1];
-                $right = $tokens[$i + 2];
-                $i += 2;
-            }
-
-            // The group is already false, no need to evaluate the rest of it
-            if ($result === false) continue;
-
-            $value = self::OperandValue($sender, $token, $operator !== null);
-            if ($operator !== null)
-                $value = self::Compare($value, $operator, self::OperandValue($sender, $right, true));
-
-            $result = (bool)$value;
-        }
-
-        return $result === true;
-    }
-
-    private static function OperandValue($sender, $operand, $isCompared)
-    {
-        list($value, $negate) = $operand;
-
-        if ($value instanceof Literal)
-            $value = $value->value;
-        else
-        {
-            switch(substr($value, 0, 1))
-            {
-                case '$':
-                    $value = Variables::ProcessTag($sender, $value, []);
-                    break;
-                case '@':
-                    $value = Culture::ProcessTag($sender, $value, []);
-                    break;
-                case '/':
-                    $value = Extensions::ProcessTag($sender, $value, []);
-                    break;
-                default:
-                    $value = self::LiteralValue($value, $isCompared);
-            }
-        }
-
-        return $negate ? !$value : $value;
-    }
-
-    /**
-     * Value of unquoted word - number, true, false, null or text.
-     * Unquoted text is FALSE when it's not compared, as in the previous versions.
-     */
-    private static function LiteralValue($word, $isCompared)
-    {
-        if (is_numeric($word)) return $word + 0;
-
-        switch(strtolower($word))
-        {
-            case 'true': return true;
-            case 'false': return false;
-            case 'null': return null;
-        }
-
-        return $isCompared ? $word : false;
-    }
-
-    private static function Compare($left, $operator, $right)
-    {
-        $cmp = self::CompareValues($left, $right);
-        switch($operator)
-        {
-            case '==': return $cmp === 0;
-            case '!=': return $cmp !== 0;
-            case '>': return $cmp !== null && $cmp > 0;
-            case '<': return $cmp !== null && $cmp < 0;
-            case '>=': return $cmp !== null && $cmp >= 0;
-            case '<=': return $cmp !== null && $cmp <= 0;
-        }
-
-        return false;
-    }
-
-    /**
-     * Compare two values, consistently across PHP versions
-     * @return int|null Negative, zero or positive. NULL if the values can't be compared.
-     */
-    private static function CompareValues($left, $right)
-    {
-        if (is_object($left) && method_exists($left, '__toString')) $left = (string)$left;
-        if (is_object($right) && method_exists($right, '__toString')) $right = (string)$right;
-
-        // Collections compared to numbers use the count of items, e.g. {#if $items > 0}
-        if (is_numeric($right) && (is_array($left) || $left instanceof \Countable)) $left = count($left);
-        if (is_numeric($left) && (is_array($right) || $right instanceof \Countable)) $right = count($right);
-
-        if (is_numeric($left) && is_numeric($right))
-            return ($left + 0) <=> ($right + 0);
-
-        if (is_bool($left) || is_bool($right))
-            return (bool)$left <=> (bool)$right;
-
-        $leftIsScalar = is_scalar($left) || $left === null;
-        $rightIsScalar = is_scalar($right) || $right === null;
-        if ($leftIsScalar && $rightIsScalar)
-            return strcmp((string)$left, (string)$right);
-
-        if (!$leftIsScalar && !$rightIsScalar)
-            return $left == $right ? 0 : null;
-
-        return null;
     }
 }

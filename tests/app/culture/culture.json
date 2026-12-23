@@ -1,0 +1,7 @@
+{
+  "default": "en-US",
+  "locale": {
+    "en-US": { "name": "English" },
+    "bg-BG": { "name": "Български", "extend": "en-US" }
+  }
+}

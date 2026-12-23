@@ -8,4 +8,6 @@ error_log
 .vs/ATMF/v16/.suo
 .vs
 .vscode
-tests/
+/vendor/
+composer.lock
+tests/**/*.cache.php

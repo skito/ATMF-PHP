@@ -2,7 +2,7 @@
 
 /**
  * ATMF Engine. Part of ATMF core.
- * @version: ATMF-PHP Engine 1.2
+ * @version: ATMF-PHP Engine 1.3
  * @license: Apache-2.0 License
  * @repository: https://github.com/skito/ATMF-PHP
  */
@@ -14,7 +14,14 @@ namespace ATMF {
         public $vars = [];
         public $eVars = [];
         public $redundancyLimit = 32;
+        public $nestingLimit = 500;
         public $allowGlobals = false;
+
+        // Internal state, used by the core classes only
+        public $_culture = null;    // Translations and settings, see CultureState
+        public $_conditions = [];   // For every open {#if} - is it still waiting for {#elseif} or {#else}
+        public $_scopes = [];       // For every rendered template with own {#use} tags
+        public $_scope = null;      // The scope of the current tag. NULL when nothing is rendered.
 
         private $_templates = [];
         private $_cultureFolder = 'culture';
@@ -23,6 +30,9 @@ namespace ATMF {
         private $_templateDiscoveryExtensions = ['tpl', 'html'];
 
         private $_callbacks = [];
+        private $_markId = null;
+        private $_marks = [];
+        private $_nestingLevel = 0;
 
         public static $latestInstance = null;
 
@@ -33,6 +43,14 @@ namespace ATMF {
         public function __construct($linkGlobalSelectors=true)
         {
             if ($linkGlobalSelectors) self::$latestInstance = $this;
+        }
+
+        /**
+         * A copy has its own translations and settings
+         */
+        public function __clone()
+        {
+            if ($this->_culture !== null) $this->_culture = clone $this->_culture;
         }
 
         /**
@@ -56,35 +74,40 @@ namespace ATMF {
          */
         public function ParseMarkup($str)
         {
-            $str = (string)$str;
+            return $this->RemoveMarks($this->ParseTags((string)$str));
+        }
 
-            // ATMF Tags
-            $parts = [];
+        /**
+         * Replace the tags once. The result may have other tags and marks, see Mark().
+         * @param string $str ATMF markup
+         * @return string
+         */
+        private function ParseTags($str)
+        {
+
+            // ATMF Tags, without the ones escaped with backslash
+            preg_match_all('/(?<!\\\\)\{(?=[$@#\/])/', $str, $matches, PREG_OFFSET_CAPTURE);
+
             $tags = [];
             $copiedPos = 0;
+            $nextPos = 0;
             $openBlocks = 0;
             $disableParsing = 0;
             $indexEach = [];
-            $startPos = -1;
 
-            while(($startPos = strpos($str, '{', $startPos + 1)) !== FALSE)
+            foreach($matches[0] as $match)
             {
-                // Skip escaping with backslash
-                if ($startPos > 0 && $str[$startPos - 1] == '\\')
-                    continue;
+                $startPos = $match[1];
+                if ($startPos < $nextPos) continue; // Nested tag
 
-                $endPos = $this->FindClosingBracket($str, $startPos);
+                $endPos = Tag::FindClosingBracket($str, $startPos);
                 if ($endPos === false)
-                {
-                    // Lone bracket in plain text (e.g. inline script) is not a tag
-                    if (in_array(substr($str, $startPos + 1, 1), ['$', '@', '#', '/'], true))
-                        die('ATMF Error: Closing curly bracket expected!');
-                    continue;
-                }
+                    throw new Exception('ATMF Error: Closing curly bracket expected!');
                 elseif ($endPos - $startPos < 3) continue; // die('ATMF Error: Empty curly brackets detected!');
 
                 // strip off top level brackets
                 $blockStr = substr($str, $startPos + 1, $endPos - $startPos - 1);
+                $nextPos = $endPos + 1;
 
                 // Parse special functions
                 if (strpos($blockStr, '#each') === 0 || strpos($blockStr, '#if') === 0)
@@ -100,19 +123,12 @@ namespace ATMF {
                     $openBlocks--;
                 }
 
-                // Parse markup
+                // Parse markup. The content of #each is parsed later for every row, when the loop variables are known.
                 if ($disableParsing == 0)
                 {
-                    $tag = Tag::ParseStr($blockStr);
-                    if ($tag != null)
-                    {
-                        // Tags are built after the scan, in order of appearance
-                        $parts[] = substr($str, $copiedPos, $startPos - $copiedPos);
-                        $tags[count($parts)] = $tag;
-                        $parts[] = '';
-                        $copiedPos = $endPos + 1;
-                        $startPos = $endPos;
-                    }
+                    // Tags are built after the scan, in order of appearance
+                    $tags[] = [substr($str, $copiedPos, $startPos - $copiedPos), Tag::ParseStr($blockStr)];
+                    $copiedPos = $nextPos;
                 }
 
                 // Until the end of the last #each
@@ -123,18 +139,26 @@ namespace ATMF {
                 }
             }
 
-            if (!empty($tags))
+            $scope = $this->_scope;
+            $conditions = $this->_conditions;
+            try
             {
-                $parts[] = substr($str, $copiedPos);
-                foreach($tags as $index => $tag)
+                $output = '';
+                foreach($tags as list($text, $tag))
                 {
-                    $parts[$index] = Tag::ToString($tag->Build($this));
+                    $this->EnterScope($text);
+                    $output .= $text;
+                    $output .= $this->CloseValue(Tag::ToString($tag->Build($this)), $output);
                 }
-                $str = implode('', $parts);
-            }
 
-            // IF blocks, resulted by ATMF operations
-            return $this->ResolveBlocks($str);
+                // IF blocks, resulted by ATMF operations
+                return $this->ResolveBlocks($output.substr($str, $copiedPos));
+            }
+            finally
+            {
+                $this->_scope = $scope;
+                $this->_conditions = $conditions;
+            }
         }
 
         /**
@@ -144,39 +168,48 @@ namespace ATMF {
          */
         public function ParseBlocks($blockStr)
         {
-            if (strpos($blockStr, '<%:block_start%><%:show%>') === 0)
+            $content = substr($blockStr, strlen($this->Mark('block_start')), -strlen($this->Mark('block_end')));
+            $showMark = $this->Mark('show');
+            $eachMark = $this->Mark('each');
+
+            if (strpos($content, $showMark) === 0)
             {
-                return substr($blockStr, 25, strlen($blockStr) - 39);
+                return substr($content, strlen($showMark));
             }
-            elseif (strpos($blockStr, '<%:block_start%><%:each%>') === 0)
+            elseif (strpos($content, $eachMark) === 0)
             {
                 $resultStr = '';
-                $str = substr($blockStr, 25, strlen($blockStr) - 39);
+                $str = substr($content, strlen($eachMark));
                 $endTagPos = strpos($str, '%>');
-                $eachTag = substr($str, 3, $endTagPos - 3);
+                $eachArgs = explode(':', substr($str, 3, $endTagPos - 3));
                 $str = substr($str, $endTagPos + 2);
-                $eachArgs = explode(':', $eachTag);
                 if (count($eachArgs) == 2)
                 {
-                    $collection = $eachArgs[0];
-                    $item = $eachArgs[1];
+                    $collection = Tag::UnescapeWord($eachArgs[0]);
+                    $item = Tag::UnescapeWord($eachArgs[1]);
 
-                    $collectionArr = Variables::Select($this, $collection);
-                    if (is_array($collectionArr) || $collectionArr instanceof \Traversable)
+                    $rows = Variables::GetList(Variables::Select($this, $collection));
+                    if ($rows !== null)
                     {
-                        foreach($collectionArr as $row)
+                        $count = count($this->eVars);
+                        try
                         {
-                            $this->eVars[] = [$item => $row];
-                            $resultStr .= $this->ParseNestedMarkup($str);
-
-                            if (count($this->eVars) > 0)
-                                array_pop($this->eVars);
+                            foreach($rows as $row)
+                            {
+                                $this->eVars[] = [$item => $row];
+                                $row = $this->ParseNestedMarkup($str, 'scope'); // The rest is still needed on the page
+                                $resultStr .= $this->Separator($resultStr, $row).$row;
+                                array_splice($this->eVars, $count);
+                            }
+                        }
+                        finally
+                        {
+                            array_splice($this->eVars, $count);
                         }
                     }
                 }
-                else $resultStr = '';
 
-                return $resultStr;
+                return $this->CloseValue($resultStr);
             }
 
 
@@ -184,34 +217,39 @@ namespace ATMF {
         }
 
         /**
-         * Resolve the blocks resulted by #if, #else, #each and #label functions
+         * (For internal use) Resolve the blocks resulted by #if, #else, #each and #label functions
          * @param string $str Markup with tags already built
          * @return string Processed markup
          */
-        private function ResolveBlocks($str)
+        public function ResolveBlocks($str)
         {
-            $startPos = strpos($str, '<%:block_start%>');
+            if ($this->_markId === null) return $str;
+
+            $startMark = $this->Mark('block_start');
+            $startPos = strpos($str, $startMark);
             if ($startPos === false) return $str;
 
             $resultStr = '';
             $copiedPos = 0;
+            $endLength = strlen($this->Mark('block_end'));
+            $showMark = $startMark.$this->Mark('show');
             while($startPos !== false)
             {
                 $endPos = $this->FindBlockEnd($str, $startPos);
                 if ($endPos === false)
-                    die('ATMF Error: Closing function block expected!');
+                    throw new Exception('ATMF Error: Closing function block expected!');
 
-                $blockStr = substr($str, $startPos, $endPos - $startPos + 14);
+                $blockStr = substr($str, $startPos, $endPos - $startPos + $endLength);
                 $resultStr .= substr($str, $copiedPos, $startPos - $copiedPos);
 
                 // Visible blocks may contain nested blocks
-                if (strpos($blockStr, '<%:block_start%><%:show%>') === 0)
-                    $resultStr .= $this->ResolveBlocks((string)$this->ParseBlocks($blockStr));
+                if (strpos($blockStr, $showMark) === 0)
+                    $resultStr .= $this->ResolveBlocks($this->ParseBlocks($blockStr));
                 else
                     $resultStr .= $this->ParseBlocks($blockStr);
 
-                $copiedPos = $endPos + 14;
-                $startPos = strpos($str, '<%:block_start%>', $copiedPos);
+                $copiedPos = $endPos + $endLength;
+                $startPos = strpos($str, $startMark, $copiedPos);
             }
 
             return $resultStr.substr($str, $copiedPos);
@@ -219,24 +257,27 @@ namespace ATMF {
 
         /**
          * Find the end of a block, including the nested ones
-         * @return int|false Position of the matching <%:block_end%>. FALSE if not found.
+         * @return int|false Position of the matching end mark. FALSE if not found.
          */
         private function FindBlockEnd($str, $startPos)
         {
+            $startMark = $this->Mark('block_start');
+            $endMark = $this->Mark('block_end');
+
             $depth = 1;
-            $nextStart = strpos($str, '<%:block_start%>', $startPos + 16);
-            $nextEnd = strpos($str, '<%:block_end%>', $startPos + 16);
+            $nextStart = strpos($str, $startMark, $startPos + strlen($startMark));
+            $nextEnd = strpos($str, $endMark, $startPos + strlen($startMark));
             while($nextEnd !== false)
             {
                 if ($nextStart !== false && $nextStart < $nextEnd)
                 {
                     $depth++;
-                    $nextStart = strpos($str, '<%:block_start%>', $nextStart + 16);
+                    $nextStart = strpos($str, $startMark, $nextStart + strlen($startMark));
                 }
                 else
                 {
                     if (--$depth == 0) return $nextEnd;
-                    $nextEnd = strpos($str, '<%:block_end%>', $nextEnd + 14);
+                    $nextEnd = strpos($str, $endMark, $nextEnd + strlen($endMark));
                 }
             }
 
@@ -244,40 +285,37 @@ namespace ATMF {
         }
 
         /**
-         * Find the closing curly bracket, including the nested ones
-         * @return int|false Position of the matching bracket. FALSE if not found.
-         */
-        private function FindClosingBracket($str, $startPos)
-        {
-            $depth = 0;
-            $length = strlen($str);
-            $pos = $startPos;
-            while(($pos += strcspn($str, '{}', $pos)) < $length)
-            {
-                if ($str[$pos] == '{') $depth++;
-                elseif (--$depth == 0) return $pos;
-                $pos++;
-            }
-
-            return false;
-        }
-
-        /**
-         * Parse markup resulted inside #each (e.g. by #template), while the loop variables are available
+         * (For internal use) Parse markup which can't wait for the next pass, e.g. the rows of #each need the loop variables
          * @param string $str ATMF markup
+         * @param string $marks Which marks to remove at the end, see RemoveMarks()
          * @return string Processed markup
          */
-        private function ParseNestedMarkup($str)
+        public function ParseNestedMarkup($str, $marks='scope|close')
         {
-            $str = $this->ParseMarkup($str);
-            for($i = 0; $i < $this->redundancyLimit && $this->HasMarkup($str); $i++)
+            if (!$this->HasMarkup($str)) return $this->RemoveMarks($str, $marks);
+
+            // E.g. a template which includes itself in its own list
+            if ($this->_nestingLevel >= $this->nestingLimit)
+                throw new Exception('ATMF Error: Template nesting limit has reached!');
+
+            $this->_nestingLevel++;
+            try
             {
-                $parsed = $this->ParseMarkup($str);
-                if ($parsed === $str) break;
-                $str = $parsed;
+                for($i = 0; $i <= $this->redundancyLimit; $i++)
+                {
+                    $parsed = $this->ParseTags($str);
+                    if ($parsed === $str) break;
+
+                    $str = $parsed;
+                    if (!$this->HasMarkup($str)) break;
+                }
+            }
+            finally
+            {
+                $this->_nestingLevel--;
             }
 
-            return $str;
+            return $this->RemoveMarks($str, $marks);
         }
 
         /**
@@ -287,21 +325,113 @@ namespace ATMF {
          */
         private function HasMarkup($str)
         {
-            if (strpos($str, '{') === false) return false;
+            return preg_match('/(?<!\\\\)\{[$@#\/]/', $str) === 1;
+        }
 
-            foreach(['{$', '{@', '{#', '{/'] as $tagStart)
-            {
-                if (substr_count($str, $tagStart) > substr_count($str, '\\'.$tagStart))
-                    return true;
-            }
+        /**
+         * (For internal use) Mark of the engine inside the markup, e.g. for the start of a block.
+         * It has a random part, so a value on the page can't contain it.
+         * @param string $name Name of the mark
+         * @param string $param Additional parameter
+         * @return string
+         */
+        public function Mark($name, $param='')
+        {
+            if ($param === '' && isset($this->_marks[$name])) return $this->_marks[$name];
+            // Only letters, because an extension may keep the digits of its arguments, e.g. for a phone number
+            if ($this->_markId === null) $this->_markId = strtr(bin2hex(random_bytes(8)), '0123456789', 'ghijklmnop');
 
-            return false;
+            $mark = '<%:'.$name.':'.$this->_markId.$param.'%>';
+            if ($param === '') $this->_marks[$name] = $mark;
+            return $mark;
+        }
+
+        /**
+         * (For internal use) Remove the marks which are not for blocks
+         * @param string $str Markup to clean
+         * @param string $names Which marks to remove
+         * @return string
+         */
+        public function RemoveMarks($str, $names='scope|close')
+        {
+            if ($this->_markId === null || strpos($str, $this->_markId) === false) return $str;
+            return preg_replace('/<%:(?:'.$names.'):'.$this->_markId.'(?::\d+)?%>/', '', $str);
+        }
+
+        /**
+         * (For internal use) Mark for a place where two texts would become a tag or escape one, which is not in any of them:
+         * a folder before a tag - "C:\" and "{$name}", or a bracket before a value - "{" and "$name}"
+         * @param string $before Text before the place
+         * @param string $after Text after the place
+         * @return string The mark or empty string if it's not needed
+         */
+        public function Separator($before, $after)
+        {
+            if ($this->_scope === null || $before === '' || $after === '') return '';
+
+            // The tags between them may disappear, e.g. {#end}, so that's not only for "{" exactly before "$"
+            $char = $before[strlen($before) - 1];
+            $isJoined = $after[0] == '{' ? $char == '\\' || $char == '{' : strpos('{}>', $char) !== false && strpos('$@#/', $after[0]) !== false;
+            return $isJoined ? $this->Mark('close') : '';
+        }
+
+        /**
+         * Separate a value from the text around it, see Separator(). There may be marks of blocks between them.
+         * @param string $value Value to close
+         * @param string $before Text before the value
+         * @return string
+         */
+        private function CloseValue($value, $before='{')
+        {
+            if ($this->_scope === null || $value === '') return $value;
+
+            if (strpos('$@#/', $value[0]) !== false && in_array(substr($before, -1), ['{', '}', '>', "\x9F"], true)) // Also after a code, see Tag::EscapeQuotes()
+                $value = $this->Mark('close').$value;
+
+            return in_array(substr($value, -1), ['\\', '{'], true) ? $value.$this->Mark('close') : $value;
+        }
+
+        /**
+         * (For internal use) Every template has its own {#use} tags. The marks show where it starts and where it ends.
+         * @param string $template Source of the template
+         * @return string
+         */
+        public function AddScope($template)
+        {
+            if ($this->_scope === null || strpos($template, '{#use') === false) return $template;
+
+            $this->_scopes[] = ['aliases' => [], 'parent' => $this->_scope];
+            return $this->Mark('scope', ':'.(count($this->_scopes) - 1)).$template.$this->Mark('scope', ':'.$this->_scope);
+        }
+
+        /**
+         * Change the current scope, if there is a mark for it in the text
+         * @param string $text Text before the next tag
+         */
+        private function EnterScope($text)
+        {
+            if (count($this->_scopes) < 2) return;
+
+            $prefix = '<%:scope:'.$this->_markId.':';
+            $pos = strrpos($text, $prefix);
+            if ($pos !== false) $this->_scope = (int)substr($text, $pos + strlen($prefix), 20);
+        }
+
+        /**
+         * (For internal use) Report a problem which doesn't stop the page
+         * @param string $message Message for the log
+         */
+        public static function Warn($message)
+        {
+            // PHP doesn't escape the messages when it displays them
+            trigger_error(str_replace('<', '&lt;', $message), E_USER_WARNING);
         }
 
         /**
          * Global selector
          * @param string $key - ATMF markup
-         * @param mixed $val - Value for setting
+         * @param mixed $val - Value for setting. NULL only reads, because it's the default value of the functions around this one
+         * in many projects. The global __('$name', null) clears the value.
          * @return mixed Parsed ATMF markup if key only is provided. NONE/VOID if value is provided.
          */
         public function __($key, $val=null)
@@ -309,18 +439,30 @@ namespace ATMF {
             $tag = Tag::ParseStr($key);
             if ($tag == null) return;
 
-            if ($val !== null) $tag->Set($this, $val);
-            else return $tag->Build($this);
+            if ($val !== null)
+            {
+                $tag->Set($this, $val);
+                return;
+            }
+
+            $value = $tag->Build($this);
+            if (!is_string($value)) return $value;
+
+            $value = $this->RemoveMarks($value);
+            return $this->_scope === null ? Tag::ExportCodes($value) : $value;
         }
 
         /**
          * Converts mustages in applicable HTML characters
-         * @param mixed $str String to escape
-         * @return string Escaped string
+         * @param mixed $str String to escape or an array with strings
+         * @return string|array Escaped string or array
          */
         public function __escape($str)
         {
-            return str_replace(['{', '}'], ['&lcub;', '&rcub;'], $str ?? '');
+            if (is_array($str)) return array_map([$this, '__escape'], $str);
+
+            // Including the marks of the blocks, see Mark()
+            return str_replace(['{', '}', '<%:'], ['&lcub;', '&rcub;', '&lt;%:'], Tag::ToString($str));
         }
 
         /**
@@ -332,7 +474,8 @@ namespace ATMF {
             if ($this->_cultureFolder != $path)
             {
                 $this->_cultureFolder = $path;
-                Culture::ResetTranslations();
+                Culture::ResetTranslations($this);
+                $this->_culture = null; // Including the settings
             }
         }
 
@@ -351,23 +494,18 @@ namespace ATMF {
          */
         public function SetCulture($culture='')
         {
+            // It may come from the visitor, e.g. from a cookie
+            $culture = is_scalar($culture) ? (string)$culture : '';
             if ($this->_currentCulture != $culture)
             {
-                /*if (empty($culture) ||
-                    !file_exists($this->_cultureFolder) ||
-                    !is_dir($this->_cultureFolder))
-                    die('ATMF Error: Culture '.$culture.' not found!');*/
+                // Not supported or it can't be a name of a folder, e.g. "../uploads" from the address of the page
+                if (!Culture::IsAllowed($this, $culture))
+                    $culture = Culture::LoadSettings($this)['default'] ?? '';
 
-                \ATMF\Culture::LoadSettings($this);
-                $default = \ATMF\Culture::$settings['default'] ?? '';
-                $locales = \ATMF\Culture::$settings['locale'] ?? [];
-
-                // Without locale settings (culture.json), the culture is used as it is
-                if (!empty($locales) && !isset($locales[$culture ?? '']))
-                    $culture = $default;
+                if ($culture === '' || $this->_currentCulture == $culture) return;
 
                 $this->_currentCulture = $culture;
-                Culture::ResetTranslations();
+                Culture::ResetTranslations($this);
             }
         }
 
@@ -379,13 +517,15 @@ namespace ATMF {
          */
         public function IsSupportedCulture(&$culture, $forceDefault=false)
         {
-            \ATMF\Culture::LoadSettings($this);
-            $isSupported = isset(\ATMF\Culture::$settings['locale'][$culture]);
+            $settings = Culture::LoadSettings($this);
+            $isSupported = is_scalar($culture) && Culture::IsAllowed($this, (string)$culture);
+
+            // Without a list in culture.json the cultures are the folders
+            if ($isSupported && empty($settings['locale']))
+                $isSupported = is_dir($this->_cultureFolder.'/'.$culture);
+
             if ($forceDefault && !$isSupported)
-            {
-                $default = \ATMF\Culture::$settings['default'] ?? '';
-                $culture = $default;
-            }
+                $culture = $settings['default'] ?? (empty($settings['locale']) ? $this->_currentCulture : '');
 
             return $isSupported;
         }
@@ -406,14 +546,15 @@ namespace ATMF {
          */
         public function GetTemplate($name)
         {
-            if (!empty( $this->_templates[$name]))
-                return $this->_templates[$name];
-            else {
-                if ($this->DiscoverTemplate($name))
-                    return $this->_templates[$name];
-            }
+            $template = $this->_templates[$name] ?? false;
+            if (!empty($template))
+                return $template;
 
-            return false;
+            if ($this->DiscoverTemplate($name))
+                return $this->_templates[$name];
+
+            // It may be empty, but it still exists
+            return $template;
         }
 
 
@@ -492,41 +633,7 @@ namespace ATMF {
                 }
             }
 
-            $output = '';
-            if ($baseTemplate != null)
-            {
-                $output = $this->GetTemplate($baseTemplate);
-                if (!$output) {
-                    die('ATMF Warning: Rend failed! Template "'.$baseTemplate.'" not found!'."\r\n");
-                }
-            }
-            else
-            {
-                $output = $this->GetTemplate('master');
-                if (!$output) $output = $this->GetTemplate('page');
-                if (!$output) {
-                    die('ATMF Warning: Rend failed! Page and/or master template must be set!'."\r\n");
-                }
-            }
-
-            $output = ''.$output;
-            $redundancy = 0;
-            while($this->HasMarkup($output))
-            {
-                if ($redundancy > $this->redundancyLimit)
-                    die('ATMF Warning: Template redundancy limit has reached!'."\r\n");
-
-                $parsed = $this->ParseMarkup($output);
-
-                // Nothing else can be resolved, e.g. "{$}" in plain text
-                if ($parsed === $output) break;
-
-                $output = $parsed;
-                $redundancy++;
-            }
-
-            // Replace escaped tags
-            $output = str_replace(['\{$', '\{@', '\{#', '\{/'], ['{$', '{@', '{#', '{/'], $output);
+            $output = $this->RendMarkup($this->GetBaseTemplate($baseTemplate));
 
             if (isset($this->_callbacks['afterrend']) && is_array($this->_callbacks['afterrend']))
             {
@@ -539,6 +646,91 @@ namespace ATMF {
 
             if ($capture) return $output;
             else echo $output;
+        }
+
+        /**
+         * Get the template for rendering
+         * @param string|null $name Name of the template. The master or the page template by default.
+         * @return string Source of the template
+         */
+        private function GetBaseTemplate($name)
+        {
+            if ($name != null)
+            {
+                $template = $this->GetTemplate($name);
+                if ($template === false)
+                    throw new Exception('ATMF Warning: Rend failed! Template "'.$name.'" not found!');
+
+                return (string)$template;
+            }
+
+            $master = $this->GetTemplate('master');
+            if ($master) return (string)$master;
+
+            $page = $this->GetTemplate('page');
+            if ($master === false && $page === false)
+                throw new Exception('ATMF Warning: Rend failed! Page and/or master template must be set!');
+
+            return (string)($page !== false ? $page : $master);
+        }
+
+        /**
+         * Parse the markup until there are no tags left
+         * @param string $output Source of the template
+         * @return string Final output
+         */
+        private function RendMarkup($output)
+        {
+            // Extensions may render other templates, so the current state is restored at the end, also after an error
+            $scopesCount = count($this->_scopes);
+            $eVarsCount = count($this->eVars);
+            $scope = $this->_scope;
+            $conditions = $this->_conditions;
+            $nestingLevel = $this->_nestingLevel;
+
+            if ($scope === null)
+            {
+                // New marks for every page
+                $this->_markId = null;
+                $this->_marks = [];
+            }
+            $this->_scopes[] = ['aliases' => [], 'parent' => $scope];
+            $this->_scope = $scopesCount;
+            $this->_conditions = [];
+            try
+            {
+                $redundancy = 0;
+                while($this->HasMarkup($output))
+                {
+                    if ($redundancy > $this->redundancyLimit)
+                        throw new Exception('ATMF Warning: Template redundancy limit has reached!');
+
+                    $parsed = $this->ParseTags($output);
+
+                    // Nothing else can be resolved, e.g. "{$}" in plain text
+                    if ($parsed === $output) break;
+
+                    $output = $parsed;
+                    $redundancy++;
+                }
+
+                // An extension may render a text without tags, but with a block from its arguments
+                $output = $this->RemoveMarks($this->ResolveBlocks($output), '\w+');
+            }
+            finally
+            {
+                array_splice($this->_scopes, $scopesCount);
+                array_splice($this->eVars, $eVarsCount);
+                $this->_scope = $scope;
+                $this->_conditions = $conditions;
+                $this->_nestingLevel = $nestingLevel;
+            }
+
+            // Replace escaped tags
+            $output = str_replace(['\{$', '\{@', '\{#', '\{/'], ['{$', '{@', '{#', '{/'], $output);
+
+            // Values in tags which are only shown, e.g. after "\". Nothing is parsed after that.
+            return $scope === null ? Tag::UnescapeWord($output) : $output;
         }
 
         /**
@@ -579,17 +771,27 @@ namespace {
 
     if (!function_exists('__')) {
         function __($key, $val=null) {
-            if (\ATMF\Engine::$latestInstance != null)
-                return \ATMF\Engine::$latestInstance->__($key, $val);
-            else die('No ATMF instances found.');
+            if (\ATMF\Engine::$latestInstance == null)
+                throw new \ATMF\Exception('No ATMF instances found.');
+
+            // An explicit NULL clears the value
+            if ($val === null && func_num_args() > 1)
+            {
+                $tag = \ATMF\Tag::ParseStr($key);
+                if ($tag !== null) $tag->Set(\ATMF\Engine::$latestInstance, null);
+                return;
+            }
+
+            return \ATMF\Engine::$latestInstance->__($key, $val);
         }
     }
 
     if (!function_exists('__escape')) {
         function __escape($str='') {
-            if (\ATMF\Engine::$latestInstance != null)
-                return \ATMF\Engine::$latestInstance->__escape($str);
-            else die('No ATMF instances found.');
+            if (\ATMF\Engine::$latestInstance == null)
+                throw new \ATMF\Exception('No ATMF instances found.');
+
+            return \ATMF\Engine::$latestInstance->__escape($str);
         }
     }
 }

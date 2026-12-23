@@ -2,7 +2,7 @@
 
 /**
  * ATMF variables handler. Part of ATMF core.
- * @version: ATMF-PHP Engine 1.1
+ * @version: ATMF-PHP Engine 1.3
  * @license: Apache-2.0 License
  * @repository: https://github.com/skito/ATMF-PHP
  */
@@ -13,22 +13,11 @@ class Variables
 {
     public static function ProcessTag($sender, $tagName, $args)
     {
-        $varname = substr($tagName, 1);
-        $str = self::Select($sender, $varname);
-        if (empty($args)) return $str;
+        $value = self::Select($sender, substr($tagName, 1));
+        if (empty($args)) return $value;
 
-        $str = Tag::ToString($str);
-        foreach($args as $arg)
-        {
-            if (is_string($arg) && substr($arg, 0, 1) == '$')
-            {
-                $varname = substr($arg, 1);
-                $str .= Tag::ToString(self::Select($sender, $varname));
-            }
-            else $str .= Tag::ToString($arg);
-        }
-
-        return $str;
+        // Append the arguments, e.g. {$firstName " " $lastName}
+        return self::Join($sender, array_merge([$value], array_values($args)));
     }
 
     public static function SetTag($sender, $tagName, $args, $value)
@@ -38,26 +27,53 @@ class Variables
         return true;
     }
 
+    /**
+     * All values as one text
+     * @param mixed $sender ATMF engine
+     * @param array $values Values to join
+     * @return string
+     */
+    public static function Join($sender, $values)
+    {
+        $text = '';
+        foreach($values as $value)
+        {
+            $value = Tag::ToString($value);
+            $text .= $sender->Separator($text, $value).$value;
+        }
+
+        return $text;
+    }
+
     public static function Select($sender, $varname)
     {
         $var = null;
-        $isAssigned = false;
         for($i=count($sender->eVars);$i > 0;$i--)
         {
             $eVars = $sender->eVars[$i-1];
-            if (self::SelectQuery($eVars, $varname, $var)) {
-                $isAssigned = true;
-                break;
-            }
+            if (self::SelectQuery($eVars, $varname, $var)) return $var;
+
+            // The loop variables hide the others with the same name, even if they don't have this property
+            if (self::HasPrefix($eVars, $varname)) return $var;
         }
 
-        if (!$isAssigned)
-        {
-            if (self::SelectQuery($sender->vars, $varname, $var)) {}
-            elseif ($sender->allowGlobals && self::SelectQuery($GLOBALS, $varname, $var)) {}
-        }
+        if (self::SelectQuery($sender->vars, $varname, $var)) {}
+        elseif ($sender->allowGlobals && self::SelectQuery($GLOBALS, $varname, $var)) {}
 
         return $var;
+    }
+
+    /**
+     * Check for a loop variable in the beginning of the name, e.g. "user" for user.address.city
+     */
+    private static function HasPrefix($eVars, $varname)
+    {
+        foreach($eVars as $name => $value)
+        {
+            if (strpos($varname.'.', $name.'.') === 0) return true;
+        }
+
+        return false;
     }
 
     public static function SelectQuery($collection, $selector, &$var)
@@ -118,5 +134,27 @@ class Variables
         }
 
         return false;
+    }
+
+    /**
+     * Get the items of a list
+     * @param mixed $value Array, object with items (e.g. ArrayIterator) or a plain object (e.g. from json_decode)
+     * @return iterable|null NULL for everything else
+     */
+    public static function GetList($value)
+    {
+        if (is_array($value) || $value instanceof \Traversable) return $value;
+        return $value instanceof \stdClass ? get_object_vars($value) : null;
+    }
+
+    /**
+     * Count the items of a list
+     * @param mixed $value Value to check
+     * @return int|null NULL if it's not a list or if it can't be counted without reading all of the items
+     */
+    public static function Count($value)
+    {
+        if (is_array($value) || $value instanceof \Countable) return count($value);
+        return $value instanceof \stdClass ? count(get_object_vars($value)) : null;
     }
 }

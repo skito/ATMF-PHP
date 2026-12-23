@@ -1,0 +1,23 @@
+{
+    "name": "skito/atmf-php",
+    "description": "Localized templates for PHP. PHP support for ATMF (Advanced-Template-Markup-Format).",
+    "type": "library",
+    "keywords": ["atmf", "i18n", "localization", "translations", "template-engine", "templates"],
+    "homepage": "https://github.com/skito/ATMF-PHP",
+    "license": "Apache-2.0",
+    "support": {
+        "issues": "https://github.com/skito/ATMF-PHP/issues",
+        "source": "https://github.com/skito/ATMF-PHP"
+    },
+    "require": {
+        "php": ">=8.0",
+        "ext-json": "*",
+        "ext-mbstring": "*"
+    },
+    "autoload": {
+        "classmap": ["atmf/"]
+    },
+    "scripts": {
+        "test": "@php tests/run.php"
+    }
+}

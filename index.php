@@ -52,9 +52,9 @@ $atmf->vars['slogan'] = 'Cultural made easy!';
 /** Read variables and translations **/
 /** ******************************* **/
 
-__('$fullname'); //Output: Advanced Template Markup Format
-__('$pagetitle'); //Output: $fullname ($shortname)
-__('@page.theFox 12 red'); //Output: The red fox made 12 steps
+__('$fullname'); //Output: Advanced-Template-Markup-Format
+__('$pagetitle'); //Output: {$fullname " (" $shortname ")"} - the value as it is, its tags are replaced on the page
+__('@page.theFox 12 red'); //Output: the red fox made 12 steps
 
 /** ******************************* **/
 

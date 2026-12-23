@@ -1,0 +1,42 @@
+# ATMF-PHP tests on PHP 8.0 - 8.5
+#
+# All versions:      sh tests/run-all.sh
+# Single version:    docker compose -f tests/docker-compose.yml run --rm php85
+# Test app:          docker compose -f tests/docker-compose.yml up app   ->  http://localhost:9000
+# Test app on 8.0:   PHP_VERSION=8.0 docker compose -f tests/docker-compose.yml up app
+
+x-test: &test
+  working_dir: /atmf
+  volumes:
+    - ..:/atmf:ro # Read-only, the tests must not write into the project
+  command: sh tests/ci.sh
+
+services:
+  php80:
+    <<: *test
+    image: php:8.0-cli-alpine
+  php81:
+    <<: *test
+    image: php:8.1-cli-alpine
+  php82:
+    <<: *test
+    image: php:8.2-cli-alpine
+  php83:
+    <<: *test
+    image: php:8.3-cli-alpine
+  php84:
+    <<: *test
+    image: php:8.4-cli-alpine
+  php85:
+    <<: *test
+    image: php:8.5-cli-alpine
+
+  app:
+    image: php:${PHP_VERSION:-8.5}-cli-alpine
+    profiles: [app]
+    working_dir: /atmf
+    volumes:
+      - ..:/atmf
+    command: php -d display_errors=1 -d error_reporting=-1 -S 0.0.0.0:9000 -t tests/app
+    ports:
+      - "9000:9000"

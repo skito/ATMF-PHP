@@ -35,4 +35,4 @@ class DateExtension implements \ATMF\Extension
         else return false;
     }
 }
-\ATMF\Extensions::Register('date', new DateExtension());
+\ATMF\Extensions::Register('date', new DateExtension(), true);
